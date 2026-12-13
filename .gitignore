@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.db
+*.sqlite3
+docs/checks/*.db
+crm_memberships.db
+.coverage
+htmlcov/
+
+# Internal order material is not part of the delivered repository.
+problem.json
+messages.json
+REQUIREMENT.md
+session-id.txt
+assets.json
+REVIEW.md
+HANDOFF.md
+BLOCKER.md
+clean/

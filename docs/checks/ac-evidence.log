@@ -1,0 +1,10 @@
+[env] python=3.11.9 fastapi=0.115.6 sqlalchemy=2.0.36 pydantic=2.10.4 db=sqlite-memory frozen_today=2026-12-13
+[AC1] window=30 total=2 included=[f22afe73, befa4f32] days_to_end=[0, 30] day31_excluded=true terminated_excluded=true past_excluded=true sorted_by=end_date
+[AC1] window=60 total=4 day60_included=true day61_excluded=true | window=90 total=6 day90_included=true day91_excluded=true
+[AC1] PASS
+[AC2] has_renewal=false total=3 ids=[31411895, b58f141e, f4762bc4] renewed_parent_excluded=true soft_deleted_renewal_ignored=true
+[AC2] has_renewal=true total=1 returned=[c9d08bcf] renewal_id=31411895
+[AC2] PASS
+[AC3] total=4 status={"active": 2, "pending": 1, "terminated": 1} tier={"bronze": 1, "gold": 2, "silver": 1} status_filter_totals={"active": 2, "pending": 1, "terminated": 1} tier_filter_totals={"bronze": 1, "gold": 2, "silver": 1} page1_eq_page2=true
+[AC3] PASS
+[RESULT] AC1=PASS AC2=PASS AC3=PASS
