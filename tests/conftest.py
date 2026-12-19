@@ -1,11 +1,28 @@
+"""Shared fixtures for the CRM memberships test suite.
+
+The suite has two tracks, selected by `CRM_DATABASE_URL`:
+
+* unset or empty: an in-memory SQLite database built with `create_all`;
+* `postgresql...`: the PostgreSQL 16 database named by the URL. Its schema
+  must already be built with `alembic upgrade head`; the tests never run
+  migrations or `create_all` on this track. Before every test the two
+  business tables are truncated while `alembic_version` is kept, and the
+  server is asserted to be PostgreSQL 16 with `pg_trgm` installed.
+"""
+from __future__ import annotations
+
 import os
 from datetime import date, datetime, timedelta, timezone
 
-os.environ.setdefault("CRM_DATABASE_URL", "sqlite://")
+DATABASE_URL = os.environ.get("CRM_DATABASE_URL", "").strip()
+USE_POSTGRES = DATABASE_URL.startswith("postgresql")
+if not DATABASE_URL:
+    DATABASE_URL = "sqlite://"
+os.environ["CRM_DATABASE_URL"] = DATABASE_URL
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -13,6 +30,10 @@ from app.db import get_db
 from app.deps import get_today
 from app.main import app
 from app.models import Base, Company, Membership
+
+# The single migration shipped with this repository.
+EXPECTED_ALEMBIC_REVISION = "0001"
+PG_SERVER_VERSION_PREFIX = "16."
 
 # Frozen reference date used by every test and by the evidence generator.
 FROZEN_TODAY = date(2026, 12, 13)
@@ -25,14 +46,68 @@ OTHER_SITE = "55555555-5555-5555-5555-555555555555"
 
 @pytest.fixture()
 def engine():
-    engine = create_engine(
+    if USE_POSTGRES:
+        pg_engine = create_engine(DATABASE_URL, future=True, pool_pre_ping=True)
+        try:
+            with pg_engine.begin() as conn:
+                tables = set(
+                    conn.execute(
+                        text(
+                            "SELECT tablename FROM pg_tables "
+                            "WHERE schemaname = current_schema()"
+                        )
+                    ).scalars()
+                )
+                missing = {"alembic_version", "crm_companies", "crm_memberships"} - tables
+                assert not missing, (
+                    "run `alembic upgrade head` against CRM_DATABASE_URL first; "
+                    f"missing tables: {sorted(missing)}"
+                )
+                revision = conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                assert revision == EXPECTED_ALEMBIC_REVISION, (
+                    "database is not at the shipped head revision: "
+                    f"alembic_version={revision!r}"
+                )
+                server_version = conn.execute(text("SHOW server_version")).scalar_one()
+                assert server_version.startswith(PG_SERVER_VERSION_PREFIX), (
+                    f"expected PostgreSQL {PG_SERVER_VERSION_PREFIX}x, got {server_version}"
+                )
+                extension = conn.execute(
+                    text(
+                        "SELECT extversion FROM pg_extension "
+                        "WHERE extname = 'pg_trgm'"
+                    )
+                ).scalar_one_or_none()
+                assert extension is not None, (
+                    "pg_trgm is missing: run `alembic upgrade head` against CRM_DATABASE_URL"
+                )
+                # Fresh business data for this test only; alembic_version is kept.
+                conn.execute(
+                    text(
+                        "TRUNCATE TABLE crm_memberships, crm_companies "
+                        "RESTART IDENTITY CASCADE"
+                    )
+                )
+            print(
+                "[db] dialect=postgresql server_version={} pg_trgm={} "
+                "alembic_version={} cleaned=crm_memberships,crm_companies "
+                "kept=alembic_version".format(server_version, extension, revision)
+            )
+            yield pg_engine
+        finally:
+            pg_engine.dispose()
+        return
+
+    sqlite_engine = create_engine(
         "sqlite+pysqlite://",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(engine)
-    yield engine
-    engine.dispose()
+    Base.metadata.create_all(sqlite_engine)
+    yield sqlite_engine
+    sqlite_engine.dispose()
 
 
 @pytest.fixture()

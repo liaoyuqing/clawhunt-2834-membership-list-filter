@@ -15,9 +15,9 @@ FastAPI + SQLAlchemy 2 实现的 `GET /api/crm/memberships`：到期区间、档
 | Alembic | 1.14.0 |
 | pytest | 8.3.4 |
 | httpx | 0.28.1 |
-| 测试数据库 | SQLite 内存库（生产目标为 PostgreSQL 16 + pg_trgm） |
+| 测试数据库 | 默认 SQLite 内存库；设置 `CRM_DATABASE_URL` 后为 PostgreSQL 16.16 + pg_trgm 1.6（实测） |
 
-生产连接串只从环境变量 `CRM_DATABASE_URL` 读取，仓库内不含任何口令。PostgreSQL 使用 `postgresql+psycopg://` 前缀；应用启动时不做隐式建表，由 Alembic 迁移负责。
+连接串只从环境变量 `CRM_DATABASE_URL` 读取，仓库内不含任何口令。PostgreSQL 使用 `postgresql+psycopg://` 前缀；应用启动时不做隐式建表，由 Alembic 迁移负责。同一变量也决定测试库：未设置时 pytest 使用内存 SQLite；设置为 PostgreSQL 时 pytest 连接该库，不再 `create_all`，要求该库已由 `alembic upgrade head` 建好结构。
 
 ## 2. 安装、建表、启动
 
@@ -36,7 +36,7 @@ $env:CRM_DATABASE_URL = "sqlite:///./crm_memberships.db"
 - 启动打印 `Application startup complete.` 与 `Uvicorn running`（监听地址由 uvicorn 默认配置决定，可用 `--host` / `--port` 覆盖）。
 - 健康检查 `GET /healthz` 返回 `{"status":"ok"}`。
 
-迁移在 PostgreSQL 上会额外执行 `CREATE EXTENSION IF NOT EXISTS pg_trgm` 并建立 `gin (name gin_trgm_ops)` 索引；SQLite 上跳过这两步。
+迁移在 PostgreSQL 上会额外执行 `CREATE EXTENSION IF NOT EXISTS pg_trgm` 并建立 `gin (name gin_trgm_ops)` 索引；SQLite 上跳过这两步。PostgreSQL 实测先执行迁移、再跑整套 pytest：`CRM_DATABASE_URL` 指向目标库后运行 `.\.venv\Scripts\python.exe -m alembic upgrade head`，见 `docs/checks/pg16-alembic.log`。
 
 ## 3. 身份与数据范围（S2-IAM 接口桩）
 
@@ -127,21 +127,44 @@ $env:CRM_DATABASE_URL = "sqlite:///./crm_memberships.db"
 
 ## 8. 测试与证据
 
+默认未设置 `CRM_DATABASE_URL`：内存 SQLite，收集 21 项，原有 20 项全部通过，PG 专用项跳过。
+
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-预期：20 passed，EXIT 0。用例覆盖三条验收条件（到期 30 天边界与 31 天排除、has_renewal=false 仅返回无续约记录、facets 与逐条统计一致）、60/90 窗口、非法窗口与排序、多值筛选、分页稳定性、org 隔离、软删除、关键字、字段契约与鉴权。
+预期：`20 passed, 1 skipped`、EXIT 0；跳过原因写明 PG 专用用例需要 `CRM_DATABASE_URL` 指向 PostgreSQL。
+
+PostgreSQL 16 实测轨道（库结构先由 Alembic 迁移）：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -v -s
+```
+
+在 `CRM_DATABASE_URL` 指向已执行 `alembic upgrade head` 的 PostgreSQL 16 库时，预期 `21 passed`、EXIT 0。`tests/test_pg_trgm_keyword.py` 仅在 PostgreSQL 轨道执行；每个用例前以 `TRUNCATE crm_memberships, crm_companies RESTART IDENTITY CASCADE` 清空业务表并保留 `alembic_version`，同时断言服务端版本为 PostgreSQL 16、`pg_trgm` 扩展存在、`alembic_version` 为 `0001`，不会用 `create_all` 代替迁移。
+
+新增用例 `test_q_uses_pg_trgm_percent_match_and_gin_index_on_postgresql` 的实测点：
+
+- 环境：`SHOW server_version` 为 16.16；`pg_extension` 中 `pg_trgm` 版本 1.6；`pg_indexes` 中 `ix_crm_companies_name_trgm` 定义为 `USING gin (name gin_trgm_ops)`。
+- 真实 `%` 匹配：虚构企业 `Fictional Nebula Logistics`，关键字 `Nebula Logistcs`（少一个 i 的拼写差异），它不是企业名的子串（SQL 探针 `ILIKE` 为 false），`similarity` 为 0.483 高于默认阈值 0.3，`%` 运算为 true；`GET /api/crm/memberships?q=Nebula Logistcs` 经 OR 条件中的 `Company.name % :keyword` 返回该企业且只返回它，`total=1`、facets 为 `{"active":1}` / `{"gold":1}`。干扰企业 `Fictional Cobalt Ventures` 的 `%` 为 false 且不返回。
+- 服务实际发出的 SQL：用例在 `before_cursor_execute` 捕获 q 请求的语句，确认查询包含 `crm_companies.name % ...`；同时保留大小写（关键字全小写仍命中）、英文子串 `ELEPHANT`、中文 `青禾` 与无结果关键字的行为断言。
+- GIN 路径：用例对 `SELECT id, name FROM crm_companies WHERE name % :keyword` 在同一事务内 `SET LOCAL enable_seqscan = off` 后真实执行并 `EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)`，计划为 `Bitmap Index Scan on ix_crm_companies_name_trgm`（`Index Cond: name % 'Nebula Logistcs'`），实际返回 1 行（目标企业）；四行小表默认会顺序扫描，所以只在 EXPLAIN 事务内关闭顺序扫描以强制走索引。
+
+完整 21 条用例仍覆盖三条验收条件（到期 30 天边界与 31 天排除、has_renewal=false 仅返回无续约记录、facets 与逐条统计一致）、60/90 窗口、非法窗口与排序、多值筛选、分页稳定性、org 隔离、软删除、关键字、字段契约与鉴权，并新增 PostgreSQL 16 的 pg_trgm `%`/GIN 路径。
 
 真实运行日志与证据：
 
 | 文件 | 内容 |
 | --- | --- |
-| `docs/checks/pytest.log` | 20 条用例逐条 PASS 与耗时 |
-| `docs/checks/pytest-junit.xml` | JUnit 机器可读结果 |
+| `docs/checks/pytest.log` | 默认 SQLite 轨道全量 21 项逐条结果（20 passed、1 skipped）与耗时 |
+| `docs/checks/pytest-junit.xml` | 默认 SQLite 轨道的 JUnit 机器可读结果 |
+| `docs/checks/pg16-pytest.log` | PostgreSQL 16.16 轨道全量 21 条逐条 PASS；含每用例数据库版本/清理行与新增用例的 similarity、`ILIKE=false`/`%`=true、GIN `EXPLAIN ANALYZE` 计划 |
+| `docs/checks/pg16-pytest-junit.xml` | PostgreSQL 16 轨道的 JUnit 机器可读结果（21 tests、0 failures、0 skipped） |
+| `docs/checks/pg16-alembic.log` | 空 PostgreSQL 库上 `alembic upgrade head` 的真实输出（`Running upgrade  -> 0001`） |
+| `docs/checks/pg16-version.log` | `psql` 查询 PostgreSQL 16.16、`pg_trgm` 1.6、GIN 索引定义与 `alembic_version` 的真实输出 |
 | `docs/checks/ac-evidence.log` | 冻结日期 2026-12-13 的 AC 实测值（包含/排除 ID、天数、facets 计数） |
 | `docs/checks/env.log` | 解释器与依赖版本 |
-| `docs/checks/alembic.log` | 迁移执行输出 |
+| `docs/checks/alembic.log` | SQLite 迁移执行输出 |
 
 重新生成 AC 证据：
 
@@ -161,7 +184,7 @@ app/schemas.py               响应模型
 app/routers/memberships.py   列表路由与参数校验
 app/services/memberships.py  筛选、排序、分页、facets 与续约反查
 alembic/versions/0001_*.py   建表与索引迁移
-tests/                       pytest 用例（固定日期 2026-12-13）
+tests/                       pytest 用例（固定日期 2026-12-13；test_pg_trgm_keyword.py 为 PG16 专用）
 scripts/generate_evidence.py AC 证据生成器
 docs/checks/                 测试与证据日志
 ```
@@ -170,4 +193,5 @@ docs/checks/                 测试与证据日志
 
 - 测试与示例数据全部为虚构名称；仓库不包含真实企业、个人信息、密钥或访问令牌。
 - 本服务不调用任何外部 SDK，配置只从环境变量读取。
+- 测试默认在内存 SQLite 上运行；设置 `CRM_DATABASE_URL` 指向已迁移的 PostgreSQL 16 库后，同一套用例（含 pg_trgm 专用项）在该库上运行，证据见 `docs/checks/pg16-pytest.log`。
 - 依赖其他工单：S2-IAM 身份与数据范围，当前以请求头接口桩先行，见第 3 节。

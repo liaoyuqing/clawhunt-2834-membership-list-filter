@@ -1,0 +1,38 @@
+SELECT version();
+                                                   version                                                    
+--------------------------------------------------------------------------------------------------------------
+ PostgreSQL 16.16 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 12.3.0 20230508 (Anolis OS 12.3.0-15), 64-bit
+(1 row)
+
+SHOW server_version;
+ server_version 
+----------------
+ 16.16
+(1 row)
+
+SELECT extname, extversion FROM pg_extension WHERE extname = 'pg_trgm';
+ extname | extversion 
+---------+------------
+ pg_trgm | 1.6
+(1 row)
+
+SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'crm_companies' AND indexname = 'ix_crm_companies_name_trgm';
+         indexname          |                                           indexdef                                            
+----------------------------+-----------------------------------------------------------------------------------------------
+ ix_crm_companies_name_trgm | CREATE INDEX ix_crm_companies_name_trgm ON public.crm_companies USING gin (name gin_trgm_ops)
+(1 row)
+
+SELECT version_num FROM alembic_version;
+ version_num 
+-------------
+ 0001
+(1 row)
+
+SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;
+    tablename    
+-----------------
+ alembic_version
+ crm_companies
+ crm_memberships
+(3 rows)
+
